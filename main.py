@@ -4,8 +4,9 @@ from pydantic import BaseModel
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
 
-# Получаем ссылку на базу данных из настроек Render
-DATABASE_URL = os.environ.get("DATABASE_URL")
+# Получаем ссылку на базу данных из настроек Render (или используем дефолтную)
+DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://neondb_owner:npg_9xHEgpZyIu5d@ep-bold-star-bgbjw5zi-pooler.c-9.eu-central-1.aws.neon.tech/neondb?sslmode=require")
+
 PRIV_PATH = "private.key"
 PUB_PATH = "public.key"
 
@@ -20,11 +21,9 @@ def init_keys():
             serialization.Encoding.Raw, serialization.PublicFormat.Raw))
 
 def db():
-    # Подключаемся к PostgreSQL
     conn = psycopg2.connect(DATABASE_URL, sslmode='require')
     cur = conn.cursor()
     
-    # Создаем таблицы, если их нет
     cur.execute("""CREATE TABLE IF NOT EXISTS licenses(
         key_hash TEXT PRIMARY KEY, hwid TEXT,
         expires_at BIGINT, banned INTEGER DEFAULT 0, created_at BIGINT,
@@ -34,7 +33,7 @@ def db():
         cur.execute("ALTER TABLE licenses ADD COLUMN user_id BIGINT")
         conn.commit()
     except psycopg2.errors.DuplicateColumn:
-        conn.rollback() # Колонка уже существует
+        conn.rollback() 
         
     cur.execute("""CREATE TABLE IF NOT EXISTS used_nonces(
         nonce TEXT PRIMARY KEY, ts BIGINT)""")
@@ -80,7 +79,6 @@ def verify(req: VerifyReq):
         conn.close()
         raise HTTPException(403, "expired")
         
-    # Если HWID пустой, привязываем
     if hwid is None:
         cur.execute("UPDATE licenses SET hwid = %s WHERE key_hash = %s", (req.hwid, kh))
         conn.commit()
@@ -89,7 +87,7 @@ def verify(req: VerifyReq):
         conn.close()
         raise HTTPException(403, "hwid_mismatch")
 
-    # Защита от повторного использования nonce
+    # Защита от повтора (nonce)
     cur.execute("SELECT 1 FROM used_nonces WHERE nonce = %s", (req.nonce,))
     if cur.fetchone():
         conn.close()
@@ -99,8 +97,14 @@ def verify(req: VerifyReq):
     cur.execute("DELETE FROM used_nonces WHERE ts < %s", (now - 86400,))
     conn.commit()
 
-    # Подписываем ответ
-    payload = f"{req.hwid}|{exp or 0}|{now + 3600}|{req.nonce}"
+    # ==========================================
+    # ОПРЕДЕЛЯЕМ СТАТУС (VIP или FREE)
+    # ==========================================
+    tier = "VIP" if req.key.startswith("VIP-") else "FREE"
+
+    # Формируем ответ с добавлением tier в конец
+    payload = f"{req.hwid}|{exp or 0}|{now + 3600}|{req.nonce}|{tier}"
     sig = load_priv().sign(payload.encode()).hex()
+    
     conn.close()
     return {"payload": payload, "sig": sig}
